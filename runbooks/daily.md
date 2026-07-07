@@ -6,15 +6,20 @@ Repo: `reader-digest`. Work on `main`; commit and push directly to `main`
 ## Steps
 
 1. Setup: clone/pull latest `main`; `pip install -r requirements.txt`.
-   Export the secrets referenced by `feeds.txt` (`secret:NAME` lines) plus
-   `RESEND_API_KEY`, `DIGEST_TO`, `DIGEST_FROM` from Devin Secrets. Never
-   print secret values or private feed URLs anywhere (logs, email, commits).
+   Secrets needed (auto-injected as env vars from Devin Secrets):
+   `SUBSTACK_SID`, `RESEND_API_KEY`, `DIGEST_TO`, `DIGEST_FROM`, plus any
+   `secret:NAME` feeds in `feeds.txt`. Never print secret values or private
+   feed URLs anywhere (logs, email, commits). Devin's Chrome browser must be
+   available (the script attaches over CDP for Cloudflare-blocked feeds).
 2. Collect: `python scripts/fetch_new_items.py > /tmp/new_items.json`.
-   This returns only items not already in `state/covered.json` (the
+   The Substack subscription list is discovered dynamically via the API;
+   the script returns only items not already in `state/covered.json` (the
    authoritative dedup state — do not rely on session notes for dedup) and a
    list of unreachable feeds.
 3. If `items` is empty: send NO email. Still note unreachable feeds in
-   session notes, then stop.
+   session notes, then stop. If discovery was skipped because `SUBSTACK_SID`
+   is missing/expired, tell the user it needs refreshing (re-login via
+   Devin's browser).
 4. Summarize each item from its full text (fetch the article page only if
    `truncated` is true). Deliberately no personalization — full text in,
    summary out:

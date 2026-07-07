@@ -14,7 +14,8 @@ Repo: `reader-digest`. Work on `main`; commit and push directly to `main`.
    it satisfies.
 4. Discovery: from this week's themes + `heuristics.md`, search the open web
    and Substack for **exactly 3** related articles from publications NOT in
-   `feeds.txt`. Exclude anything already in `state/covered.json`. For each:
+   the current subscription list (as discovered dynamically by
+   `scripts/fetch_new_items.py`) nor in `feeds.txt`. Exclude anything already in `state/covered.json`. For each:
    L1 (one line, ≤25 words) + one sentence on why it's relevant.
    - v2 stub: Twitter/X discovery is OUT OF SCOPE for v1 (logged-out X is
      unreliable). Do not attempt it.

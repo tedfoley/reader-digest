@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Fetch all feeds in feeds.txt and print new (not-yet-covered) items as JSON.
+"""Discover Substack subscriptions dynamically and print new items as JSON.
 
 Usage: python scripts/fetch_new_items.py > new_items.json
 
-- feeds.txt lines of the form `secret:NAME` are resolved from the environment
-  variable NAME (the private authenticated feed URL). The URL is never printed;
-  such feeds are identified by their hostname/publication title only.
+- The subscription list is fetched live from substack.com/api/v1/subscriptions
+  using the SUBSTACK_SID session cookie (Devin Secret) — no static list to
+  maintain. Extra non-Substack feeds may be added in feeds.txt (optional).
 - Dedup is by URL against state/covered.json (the authoritative state).
-- Unreachable feeds (404/timeout/etc.) are skipped and reported in the
-  `unreachable_feeds` field; they never fail the run.
+- *.substack.com blocks plain HTTP clients from datacenter IPs with a
+  Cloudflare challenge, so fetching falls back to Devin's real Chrome via CDP;
+  the session cookie is injected there, which also unlocks paid full content.
+- Unreachable feeds are skipped and reported in `unreachable_feeds`; they
+  never fail the run. The cookie value is never printed.
 
 Output JSON: {"items": [{url, title, feed, date, content, truncated}],
               "unreachable_feeds": ["label", ...]}
@@ -30,8 +33,7 @@ _browser_page = None
 
 
 def _get_browser_page():
-    """Attach to Devin's Chrome over CDP (used to clear Cloudflare challenges
-    on *.substack.com, which block plain HTTP clients from datacenter IPs)."""
+    """Attach to Devin's Chrome over CDP with the Substack session cookie."""
     global _browser_page
     if _browser_page is not None:
         return _browser_page
@@ -40,31 +42,66 @@ def _get_browser_page():
     port = port_file.read_text().splitlines()[0].strip()
     pw = sync_playwright().start()
     browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-    _browser_page = browser.contexts[0].new_page()
+    ctx = browser.contexts[0]
+    sid = os.environ.get("SUBSTACK_SID")
+    if sid:
+        ctx.add_cookies([{"name": "substack.sid", "value": sid,
+                          "domain": ".substack.com", "path": "/",
+                          "httpOnly": True, "secure": True}])
+    _browser_page = ctx.new_page()
     return _browser_page
 
 
-def fetch_url(url: str, label: str) -> bytes:
-    """GET a URL; on a Cloudflare 403, fall back to the real browser."""
-    resp = requests.get(url, timeout=TIMEOUT,
-                        headers={"User-Agent": "reader-digest/1.0"})
-    if resp.status_code != 403:
-        resp.raise_for_status()
-        return resp.content
+def browser_get(url: str, label: str) -> str:
+    """Fetch a URL in the real browser, waiting out any Cloudflare challenge.
+
+    Navigates once per host (to clear the challenge), then uses in-page
+    fetch() so the raw response body is returned without XML-viewer wrapping.
+    """
+    from urllib.parse import urlsplit
     page = _get_browser_page()
-    page.goto(url, wait_until="domcontentloaded")
-    for _ in range(24):  # wait up to 2 min for the challenge to clear
-        if "just a moment" not in page.title().lower():
-            break
-        time.sleep(5)
-    else:
-        raise RuntimeError(f"Cloudflare challenge did not clear for {label}")
-    body = page.evaluate(
+    host = urlsplit(url).netloc
+    if urlsplit(page.url).netloc != host:
+        last_err = None
+        for _ in range(3):
+            try:
+                page.goto(f"https://{host}/", wait_until="domcontentloaded",
+                          timeout=60000)
+                break
+            except Exception as e:
+                last_err = e
+        else:
+            raise RuntimeError(f"could not navigate to {host}: {last_err}")
+        for _ in range(24):  # wait up to 2 min for the challenge to clear
+            if "just a moment" not in page.title().lower():
+                break
+            time.sleep(5)
+        else:
+            raise RuntimeError(f"Cloudflare challenge did not clear for {label}")
+    # Publications with custom domains redirect (e.g. x.substack.com ->
+    # www.x.com); re-anchor the fetch to the final origin to stay same-origin.
+    final_host = urlsplit(page.url).netloc or host
+    parts = urlsplit(url)
+    url = parts._replace(scheme="https", netloc=final_host).geturl()
+    return page.evaluate(
         "url => fetch(url, {credentials:'include'}).then(r => "
         "{ if (!r.ok) throw new Error('HTTP '+r.status); return r.text(); })",
         url,
     )
-    return body.encode()
+
+
+def fetch_url(url: str, label: str) -> bytes:
+    """GET a URL; on a Cloudflare 403, fall back to the real browser."""
+    try:
+        resp = requests.get(url, timeout=TIMEOUT,
+                            headers={"User-Agent": "reader-digest/1.0"})
+        if resp.status_code != 403:
+            resp.raise_for_status()
+            return resp.content
+    except requests.RequestException as e:
+        if not isinstance(e, requests.HTTPError):
+            raise
+    return browser_get(url, label).encode()
 
 
 def redact(url: str) -> str:
@@ -73,15 +110,31 @@ def redact(url: str) -> str:
     return url.split("?")[0]
 
 
-def feed_label(url: str, is_secret: bool, secret_name: str = "") -> str:
-    if is_secret:
-        return f"secret:{secret_name}"
-    return redact(url)
-
-
-def load_feeds():
+def discover_subscriptions():
+    """Return [(feed_url, label)] for every current Substack subscription."""
+    if not os.environ.get("SUBSTACK_SID"):
+        print("WARNING: SUBSTACK_SID not set; skipping dynamic discovery",
+              file=sys.stderr)
+        return []
+    data = json.loads(browser_get(
+        "https://substack.com/api/v1/subscriptions?tvOnly=false",
+        "substack subscriptions API"))
     feeds = []
-    for line in (ROOT / "feeds.txt").read_text().splitlines():
+    for pub in data.get("publications", []):
+        domain = pub.get("custom_domain") or f"{pub['subdomain']}.substack.com"
+        url = f"https://{domain.rstrip('/')}/feed"
+        feeds.append((url, pub.get("name") or url))
+    return feeds
+
+
+def load_extra_feeds():
+    """Optional extra feeds from feeds.txt (non-Substack or manual additions).
+    Lines of the form `secret:NAME` resolve the feed URL from env var NAME."""
+    path = ROOT / "feeds.txt"
+    if not path.exists():
+        return []
+    feeds = []
+    for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -89,12 +142,12 @@ def load_feeds():
             name = line.split(":", 1)[1].strip()
             url = os.environ.get(name)
             if not url:
-                print(f"WARNING: secret {name} not set in environment; skipping",
+                print(f"WARNING: secret {name} not set; skipping",
                       file=sys.stderr)
                 continue
-            feeds.append((url, feed_label(url, True, name)))
+            feeds.append((url, f"secret:{name}"))
         else:
-            feeds.append((line, feed_label(line, False)))
+            feeds.append((line, redact(line)))
     return feeds
 
 
@@ -106,13 +159,20 @@ def main():
     covered = json.loads((ROOT / "state" / "covered.json").read_text())
     covered_urls = {norm_url(i["url"]) for i in covered.get("items", [])}
 
+    feeds, seen = [], set()
+    for url, label in discover_subscriptions() + load_extra_feeds():
+        if norm_url(url) in seen:
+            continue
+        seen.add(norm_url(url))
+        feeds.append((url, label))
+
     items, unreachable = [], []
-    for url, label in load_feeds():
+    for url, label in feeds:
         try:
             parsed = feedparser.parse(fetch_url(url, label))
         except Exception as e:
-            print(f"WARNING: feed unreachable: {label}: {type(e).__name__}",
-                  file=sys.stderr)
+            print(f"WARNING: feed unreachable: {label}: {type(e).__name__}: "
+                  f"{redact(str(e))[:200]}", file=sys.stderr)
             unreachable.append(label)
             continue
         pub = parsed.feed.get("title", label)
