@@ -1,0 +1,9 @@
+# OPTIONAL extra feeds, one URL per line. Lines starting with # are comments.
+#
+# The Substack subscription list is discovered DYNAMICALLY each run from
+# substack.com/api/v1/subscriptions using the SUBSTACK_SID Devin Secret —
+# do not list Substack subscriptions here; just subscribe on Substack.
+#
+# Use this file only for extra feeds outside Substack (or one-offs).
+# A line of the form `secret:NAME` resolves the feed URL from the Devin
+# Secret NAME (for private/tokenized feed URLs — never paste those here).
