@@ -1,0 +1,11 @@
+# One feed URL per line. Lines starting with # are comments.
+# Free Substack publications: https://<publication>.substack.com/feed
+# PAID subscriptions: reference a Devin Secret by name using the form
+#   secret:SECRET_NAME
+# The secret's value must be the full private authenticated feed URL
+# (Substack Settings -> Subscriptions -> RSS). NEVER paste the URL here.
+#
+# Examples (replace with real feeds):
+# https://www.astralcodexten.com/feed
+# https://thezvi.substack.com/feed
+# secret:READER_DIGEST_FEED_EXAMPLEPUB
