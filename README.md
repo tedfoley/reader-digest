@@ -15,6 +15,7 @@ Config + state for two Devin Automations that digest my Substack subscriptions:
 | `feeds.txt` | Optional EXTRA feeds only. The Substack subscription list is discovered dynamically each run via `substack.com/api/v1/subscriptions` using the `SUBSTACK_SID` secret — subscribing/unsubscribing on Substack is all that's needed. Private feed URLs referenced as `secret:NAME`. |
 | `heuristics.md` | Owner-edited ranking criteria for the weekly briefing. |
 | `state/covered.json` | Authoritative dedup state: every item ever digested or recommended. Updated + committed by each run. |
+| `state/subscriptions.json` | Feed-list cache written on each successful live discovery; used as fallback when discovery is unavailable. |
 | `digests/YYYY-MM-DD.md` | The daily digest bodies (L1 + L2), committed by each daily run; the weekly run reads these for L2 overviews. |
 | `runbooks/daily.md`, `runbooks/weekly.md` | Step-by-step instructions the Automation sessions follow. |
 | `scripts/` | Helper scripts (feed fetch + dedup, state update, Resend email). |
@@ -30,11 +31,16 @@ Config + state for two Devin Automations that digest my Substack subscriptions:
 
 ## Fetching notes
 
-- `*.substack.com` serves a Cloudflare challenge to plain HTTP clients from
-  datacenter IPs; `scripts/fetch_new_items.py` falls back to Devin's real
-  Chrome (CDP) automatically, injecting `SUBSTACK_SID` for auth.
-- If `SUBSTACK_SID` is expired/missing, discovery is skipped and the run
-  reports it in the email footer instead of failing.
+- Feeds are fetched with browser-impersonated HTTP (`curl_cffi`), which works
+  for custom-domain publications.
+- `*.substack.com` serves a Cloudflare challenge to datacenter IPs;
+  `scripts/fetch_new_items.py` falls back to Devin's real Chrome (CDP) with
+  `SUBSTACK_SID` injected, and if the challenge won't clear there either, to
+  the r.jina.ai reader proxy via the public posts API (no cookie is sent to
+  the proxy, so paid posts arrive as public previews).
+- If live subscription discovery fails (missing/expired `SUBSTACK_SID` or
+  Cloudflare), the run uses the cached `state/subscriptions.json` and reports
+  it in the email footer instead of failing.
 
 ## Failure handling
 
