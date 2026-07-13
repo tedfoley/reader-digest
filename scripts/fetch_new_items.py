@@ -10,11 +10,20 @@ Usage: python scripts/fetch_new_items.py > new_items.json
 - *.substack.com blocks plain HTTP clients from datacenter IPs with a
   Cloudflare challenge, so fetching falls back to Devin's real Chrome via CDP;
   the session cookie is injected there, which also unlocks paid full content.
+  If the challenge does not clear in the browser either, *.substack.com
+  publications are fetched through the r.jina.ai reader proxy using the
+  public posts API (no cookie is ever sent to the proxy, so paid posts
+  arrive truncated to their public preview).
 - Unreachable feeds are skipped and reported in `unreachable_feeds`; they
   never fail the run. The cookie value is never printed.
 
 Output JSON: {"items": [{url, title, feed, date, content, truncated}],
-              "unreachable_feeds": ["label", ...]}
+              "unreachable_feeds": ["label", ...],
+              "warnings": ["...", ...]}
+
+Each successful discovery caches the feed list in state/subscriptions.json;
+if live discovery fails (missing/expired SUBSTACK_SID, Cloudflare block),
+the cached list is used so the run can still cover reachable feeds.
 """
 import json
 import os
@@ -24,12 +33,15 @@ import time
 from pathlib import Path
 
 import feedparser
-import requests
+from curl_cffi import requests
 
 ROOT = Path(__file__).resolve().parent.parent
+SUBS_CACHE = ROOT / "state" / "subscriptions.json"
 TIMEOUT = 30
+WARNINGS = []
 
 _browser_page = None
+_challenge_stuck = False
 
 
 def _get_browser_page():
@@ -58,7 +70,10 @@ def browser_get(url: str, label: str) -> str:
     Navigates once per host (to clear the challenge), then uses in-page
     fetch() so the raw response body is returned without XML-viewer wrapping.
     """
+    global _challenge_stuck
     from urllib.parse import urlsplit
+    if _challenge_stuck:
+        raise RuntimeError("Cloudflare challenge already stuck this run")
     page = _get_browser_page()
     host = urlsplit(url).netloc
     if urlsplit(page.url).netloc != host:
@@ -77,6 +92,7 @@ def browser_get(url: str, label: str) -> str:
                 break
             time.sleep(5)
         else:
+            _challenge_stuck = True
             raise RuntimeError(f"Cloudflare challenge did not clear for {label}")
     # Publications with custom domains redirect (e.g. x.substack.com ->
     # www.x.com); re-anchor the fetch to the final origin to stay same-origin.
@@ -93,15 +109,43 @@ def browser_get(url: str, label: str) -> str:
 def fetch_url(url: str, label: str) -> bytes:
     """GET a URL; on a Cloudflare 403, fall back to the real browser."""
     try:
-        resp = requests.get(url, timeout=TIMEOUT,
-                            headers={"User-Agent": "reader-digest/1.0"})
+        resp = requests.get(url, timeout=TIMEOUT, impersonate="chrome")
         if resp.status_code != 403:
             resp.raise_for_status()
             return resp.content
-    except requests.RequestException as e:
-        if not isinstance(e, requests.HTTPError):
-            raise
+    except requests.exceptions.HTTPError:
+        raise
+    except requests.exceptions.RequestException:
+        pass
     return browser_get(url, label).encode()
+
+
+def jina_posts(feed_url: str):
+    """Fetch a publication's recent posts via the r.jina.ai reader proxy.
+
+    Uses the public Substack posts API; the session cookie is never sent to
+    the proxy, so paid posts are truncated to their public preview. Returns
+    entries in the same shape as the feed parser path.
+    """
+    from urllib.parse import urlsplit
+    host = urlsplit(feed_url).netloc
+    resp = requests.get(
+        f"https://r.jina.ai/https://{host}/api/v1/posts%3Flimit=20",
+        timeout=120, impersonate="chrome",
+        headers={"X-Return-Format": "text"})
+    resp.raise_for_status()
+    raw = resp.text
+    data = json.loads(raw[raw.find("[{"):])
+    entries = []
+    for p in data:
+        entries.append({
+            "url": p.get("canonical_url", ""),
+            "title": p.get("title", "(untitled)"),
+            "date": p.get("post_date", ""),
+            "content": p.get("body_html") or p.get("description") or "",
+            "paid_preview_only": p.get("audience") == "only_paid",
+        })
+    return entries
 
 
 def redact(url: str) -> str:
@@ -110,20 +154,40 @@ def redact(url: str) -> str:
     return url.split("?")[0]
 
 
+def _cached_subscriptions(reason):
+    """Fall back to the feed list cached from the last successful discovery."""
+    msg = f"live subscription discovery unavailable ({reason})"
+    if SUBS_CACHE.exists():
+        cached = json.loads(SUBS_CACHE.read_text())
+        WARNINGS.append(f"{msg}; using cached list "
+                        f"({len(cached)} feeds) from state/subscriptions.json")
+        print(f"WARNING: {WARNINGS[-1]}", file=sys.stderr)
+        return [(f["url"], f["label"]) for f in cached]
+    WARNINGS.append(f"{msg} and no cached list exists; "
+                    "Substack subscriptions were NOT covered this run")
+    print(f"WARNING: {WARNINGS[-1]}", file=sys.stderr)
+    return []
+
+
 def discover_subscriptions():
     """Return [(feed_url, label)] for every current Substack subscription."""
     if not os.environ.get("SUBSTACK_SID"):
-        print("WARNING: SUBSTACK_SID not set; skipping dynamic discovery",
-              file=sys.stderr)
-        return []
-    data = json.loads(browser_get(
-        "https://substack.com/api/v1/subscriptions?tvOnly=false",
-        "substack subscriptions API"))
+        return _cached_subscriptions("SUBSTACK_SID not set")
+    try:
+        data = json.loads(browser_get(
+            "https://substack.com/api/v1/subscriptions?tvOnly=false",
+            "substack subscriptions API"))
+        pubs = data["publications"]
+    except Exception as e:
+        return _cached_subscriptions(f"{type(e).__name__}: "
+                                     f"{redact(str(e))[:120]}")
     feeds = []
-    for pub in data.get("publications", []):
+    for pub in pubs:
         domain = pub.get("custom_domain") or f"{pub['subdomain']}.substack.com"
         url = f"https://{domain.rstrip('/')}/feed"
         feeds.append((url, pub.get("name") or url))
+    SUBS_CACHE.write_text(json.dumps(
+        [{"url": u, "label": l} for u, l in feeds], indent=2) + "\n")
     return feeds
 
 
@@ -171,6 +235,21 @@ def main():
         try:
             parsed = feedparser.parse(fetch_url(url, label))
         except Exception as e:
+            if ".substack.com" in url:
+                try:
+                    for p in jina_posts(url):
+                        link = p.pop("url")
+                        if not link or norm_url(link) in covered_urls:
+                            continue
+                        content = p.pop("content")
+                        items.append({"url": redact(link), **p,
+                                      "feed": label, "content": content,
+                                      "truncated": len(content) < 1500})
+                    print(f"NOTE: fetched {label} via reader proxy",
+                          file=sys.stderr)
+                    continue
+                except Exception as e2:
+                    e = e2
             print(f"WARNING: feed unreachable: {label}: {type(e).__name__}: "
                   f"{redact(str(e))[:200]}", file=sys.stderr)
             unreachable.append(label)
@@ -193,8 +272,8 @@ def main():
                 "content": content,
                 "truncated": len(content) < 1500,
             })
-    json.dump({"items": items, "unreachable_feeds": unreachable},
-              sys.stdout, indent=2)
+    json.dump({"items": items, "unreachable_feeds": unreachable,
+               "warnings": WARNINGS}, sys.stdout, indent=2)
 
 
 if __name__ == "__main__":
