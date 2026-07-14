@@ -3,9 +3,11 @@
 
 Usage: python scripts/fetch_new_items.py > new_items.json
 
-- The subscription list is fetched live from substack.com/api/v1/subscriptions
-  using the SUBSTACK_SID session cookie (Devin Secret) — no static list to
-  maintain. Extra non-Substack feeds may be added in feeds.txt (optional).
+- The subscription list is fetched live from the paginated
+  substack.com/api/v1/subscriptions/all endpoint using the SUBSTACK_SID
+  session cookie (Devin Secret) — no static list to maintain. (The older
+  /api/v1/subscriptions endpoint returns only a small subset.)
+  Extra non-Substack feeds may be added in feeds.txt (optional).
 - Dedup is by URL against state/covered.json (the authoritative state).
 - *.substack.com blocks plain HTTP clients from datacenter IPs with a
   Cloudflare challenge, so fetching falls back to Devin's real Chrome via CDP;
@@ -170,21 +172,39 @@ def _cached_subscriptions(reason):
 
 
 def discover_subscriptions():
-    """Return [(feed_url, label)] for every current Substack subscription."""
+    """Return [(feed_url, label)] for every current Substack subscription.
+
+    Uses the paginated /api/v1/subscriptions/all endpoint, which covers all
+    subscriptions (free and paid); /api/v1/subscriptions omits most of them.
+    """
     if not os.environ.get("SUBSTACK_SID"):
         return _cached_subscriptions("SUBSTACK_SID not set")
     try:
-        data = json.loads(browser_get(
-            "https://substack.com/api/v1/subscriptions?tvOnly=false",
-            "substack subscriptions API"))
-        pubs = data["publications"]
+        pubs, cursor = [], None
+        for _ in range(50):
+            api = "https://substack.com/api/v1/subscriptions/all"
+            if cursor:
+                api += f"?cursor={cursor}"
+            data = json.loads(browser_get(api, "substack subscriptions API"))
+            pubs += [it["pub"] for it in data["items"]
+                     if it.get("type") == "subscription"]
+            cursor = data.get("nextCursor")
+            if not cursor:
+                break
     except Exception as e:
         return _cached_subscriptions(f"{type(e).__name__}: "
                                      f"{redact(str(e))[:120]}")
-    feeds = []
+    feeds, seen = [], set()
     for pub in pubs:
-        domain = pub.get("custom_domain") or f"{pub['subdomain']}.substack.com"
-        url = f"https://{domain.rstrip('/')}/feed"
+        domain = (pub.get("custom_domain")
+                  or (pub.get("base_url") or "").split("//")[-1]
+                  or ((pub.get("subdomain") or "") and
+                      f"{pub['subdomain']}.substack.com"))
+        domain = (domain or "").rstrip("/")
+        if not domain or domain in seen:
+            continue
+        seen.add(domain)
+        url = f"https://{domain}/feed"
         feeds.append((url, pub.get("name") or url))
     SUBS_CACHE.write_text(json.dumps(
         [{"url": u, "label": l} for u, l in feeds], indent=2) + "\n")
