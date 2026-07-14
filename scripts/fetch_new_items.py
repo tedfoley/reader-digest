@@ -244,7 +244,8 @@ def main():
                         content = p.pop("content")
                         items.append({"url": redact(link), **p,
                                       "feed": label, "content": content,
-                                      "truncated": len(content) < 1500})
+                                      "truncated": p["paid_preview_only"]
+                                      or len(content) < 1500})
                     print(f"NOTE: fetched {label} via reader proxy",
                           file=sys.stderr)
                     continue
