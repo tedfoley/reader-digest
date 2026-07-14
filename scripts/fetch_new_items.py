@@ -197,10 +197,10 @@ def discover_subscriptions():
     feeds, seen = [], set()
     for pub in pubs:
         domain = (pub.get("custom_domain")
-                  or pub.get("base_url", "").split("//")[-1]
-                  or (pub.get("subdomain", "") and
+                  or (pub.get("base_url") or "").split("//")[-1]
+                  or ((pub.get("subdomain") or "") and
                       f"{pub['subdomain']}.substack.com"))
-        domain = domain.rstrip("/")
+        domain = (domain or "").rstrip("/")
         if not domain or domain in seen:
             continue
         seen.add(domain)
